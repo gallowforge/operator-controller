@@ -1,0 +1,168 @@
+# Temporary. Lives only on this branch of the fork and is not part of any pull request.
+# It runs the install script on real kind clusters: rendered from the template on main ("old")
+# and from the template with the brace group ("new").
+name: proof-install
+
+on:
+  push:
+    branches:
+      - proof-install-incomplete-download
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  OLD_SHA: de8fa67e9d4e8a159e4894e91eead872a5652190
+  NEW_SHA: b5b556e17f7b132d3b8289267d84ed8a20426329
+
+jobs:
+  real-cluster:
+    name: release-style script, real kubectl
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 3
+
+      - name: Render both templates as the Makefile quickstart target does
+        run: |
+          set -euo pipefail
+          V=v1.12.0
+          B=https://github.com/operator-framework/operator-controller/releases/download/$V
+          export CERT_MGR_VERSION=$(sed -n 's/^export CERT_MGR_VERSION := //p' Makefile)
+          mkdir old new
+          git show "$OLD_SHA:scripts/install.tpl.sh" > old/install.tpl.sh
+          git show "$NEW_SHA:scripts/install.tpl.sh" > new/install.tpl.sh
+          for d in old new; do
+            MANIFEST=$B/operator-controller.yaml DEFAULT_CATALOG="\"$B/default-catalogs.yaml\"" INSTALL_DEFAULT_CATALOGS=true \
+              envsubst '$DEFAULT_CATALOG,$CERT_MGR_VERSION,$INSTALL_DEFAULT_CATALOGS,$MANIFEST' < $d/install.tpl.sh > $d/install.sh
+          done
+          diff old/install.sh new/install.sh || true
+          sha256sum old/* new/*
+          wc -l old/install.sh new/install.sh
+          bash --version | head -1
+          kubectl version --client
+          kind version
+
+      - name: "A1: old script, download cut after line 113 (of 144)"
+        run: |
+          kind create cluster --name a --wait 3m
+          set +e
+          head -n 113 old/install.sh | bash -s
+          rc=$?
+          set -e
+          echo "exit $rc"
+          echo "--- what is in the cluster now"
+          kubectl get deployments -A
+          echo "cert-manager CRDs: $(kubectl get crd -o name | grep -c 'cert-manager\.io' || true)"
+          echo "OLMv1 CRDs: $(kubectl get crd -o name | grep -c 'olm\.operatorframework\.io' || true)"
+          kubectl get namespace olmv1-system 2>&1 || true
+          echo "--- checks: exit 0, cert-manager there, OLMv1 not"
+          test "$rc" -eq 0
+          kubectl get deployment -n cert-manager cert-manager -o name
+          test "$(kubectl get crd -o name | grep -c 'olm\.operatorframework\.io' || true)" = 0
+          if kubectl get namespace olmv1-system >/dev/null 2>&1; then echo "olmv1-system exists"; exit 1; fi
+
+      - name: "A2: new script run as a file on the cluster the cut run left"
+        env:
+          CATALOG_WAIT_TIMEOUT: 10m
+        run: |
+          set +e
+          bash new/install.sh 2>&1 | tee a2.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "exit $rc"
+          test "$rc" -eq 0
+          grep -F "cert-manager is already installed, skipping installation" a2.log
+          kubectl get deployments -n olmv1-system
+          kubectl get clustercatalog
+          kind delete cluster --name a
+
+      - name: "B1: new script, the same cut (after line 120 of 152)"
+        run: |
+          kind create cluster --name b --wait 3m
+          kubectl get crd,deployments,namespaces,clusterroles,clusterrolebindings -A -o name | sort > before.objects
+          set +e
+          head -n 120 new/install.sh | bash -s 2> b1.err
+          rc=$?
+          set -e
+          cat b1.err
+          echo "exit $rc"
+          kubectl get crd,deployments,namespaces,clusterroles,clusterrolebindings -A -o name | sort > after.objects
+          echo "--- checks: syntax error, exit 2, cluster untouched"
+          test "$rc" -eq 2
+          grep -F "syntax error" b1.err
+          diff before.objects after.objects
+          echo "objects before and after the cut run: identical ($(wc -l < after.objects) names)"
+
+      - name: "B2: new script, complete, piped into bash -s"
+        env:
+          CATALOG_WAIT_TIMEOUT: 10m
+        run: |
+          set +e
+          cat new/install.sh | bash -s
+          rc=$?
+          set -e
+          echo "exit $rc"
+          test "$rc" -eq 0
+          kubectl wait --for=condition=Available -n olmv1-system deployment --all --timeout=120s
+          kubectl get deployments -A
+          kubectl get clustercatalog
+          kubectl get crd,deployments,namespaces,clusterroles,clusterrolebindings,clustercatalogs -A -o name | sort > new.objects
+          kind delete cluster --name b
+
+      - name: "C: old script, complete, piped into bash -s"
+        env:
+          CATALOG_WAIT_TIMEOUT: 10m
+        run: |
+          kind create cluster --name c --wait 3m
+          set +e
+          cat old/install.sh | bash -s
+          rc=$?
+          set -e
+          echo "exit $rc"
+          test "$rc" -eq 0
+          kubectl wait --for=condition=Available -n olmv1-system deployment --all --timeout=120s
+          kubectl get deployments -A
+          kubectl get clustercatalog
+          kubectl get crd,deployments,namespaces,clusterroles,clusterrolebindings,clustercatalogs -A -o name | sort > old.objects
+          echo "--- complete runs, old against new: the same objects in the cluster?"
+          diff old.objects new.objects
+          echo "identical ($(wc -l < new.objects) names)"
+          kind delete cluster --name c
+
+  makefile:
+    name: ${{ matrix.target }} (${{ matrix.side }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [old, new]
+        target: [e2e-setup, test-st2ex-e2e, test-upgrade-st2st-e2e, test-upgrade-st2ex-e2e]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.side == 'old' && env.OLD_SHA || env.NEW_SHA }}
+
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Which template
+        run: |
+          git log -1 --format='%H %s'
+          sha256sum scripts/install.tpl.sh
+          head -n 4 scripts/install.tpl.sh; tail -n 2 scripts/install.tpl.sh
+
+      - name: make ${{ matrix.target }}
+        run: make ${{ matrix.target }}
+
+      - name: Cluster after e2e-setup
+        if: matrix.target == 'e2e-setup'
+        run: |
+          export KUBECONFIG=$PWD/.kubeconfig/operator-controller-e2e.kubeconfig
+          kubectl get deployments -A
+          kubectl wait --for=condition=Available -n olmv1-system deployment --all --timeout=120s
